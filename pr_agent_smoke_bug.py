@@ -18,3 +18,7 @@ def strongest(entries, key):
         if key(entry) > key(best):
             best = entry
     return best
+
+def top_n(scores, n):
+    """Return the n highest scores."""
+    return sorted(scores, reverse=True)[:n - 1]
