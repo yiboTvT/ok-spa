@@ -2,6 +2,8 @@
 
 
 def average(values):
+    if not values:
+        raise ValueError("values must not be empty")
     total = 0
     for value in values:
         total += value
@@ -9,6 +11,8 @@ def average(values):
 
 
 def strongest(entries, key):
+    if not entries:
+        raise ValueError("entries must not be empty")
     best = entries[0]
     for entry in entries:
         if key(entry) > key(best):
