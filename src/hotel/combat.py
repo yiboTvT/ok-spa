@@ -28,6 +28,11 @@ from src.task_control import is_task_cancel
 logger = Logger.get_logger(__name__)
 
 START_TIMEOUT_SECONDS = 12.0
+# An F press can miss the hourglass when the character coasts out of range.  The
+# room then keeps showing the pre-battle hint.  Give the fight a moment to load
+# first, then treat a hint that stays readable this long as "not started".
+START_CHECK_AFTER_SECONDS = 1.0
+NOT_STARTED_CONFIRM_SECONDS = 2.0
 HUD_LOSS_GRACE_SECONDS = 0.35
 # A finishing ultimate can hide the combat HUD for several seconds before the
 # result page appears.  Wait through that animation instead of treating it as
@@ -47,6 +52,7 @@ class CombatOutcome:
     # ``"victory"`` / ``"defeat"`` / ``"aborted"`` when a result page was read;
     # ``None`` for timeouts and input failures.  The engine uses it to tell a
     # lost fight (retry after 「终止并结算」) from a page it must not touch.
+    # ``"not_started"`` means the room still asks for the battle interaction.
     result: str | None = None
 
 
@@ -84,16 +90,26 @@ class HotelCombat:
     def _respond(self, prompt):
         self.session.press(RESOLVE_KEY if prompt == "resolve" else "shift")
 
-    def _wait_for_hud(self):
+    def _wait_for_hud(self) -> str | None:
+        """Return ``None`` once the HUD is up, else why the fight is not running."""
         start = self.clock()
+        hint_since = None
         while self.clock() - start < START_TIMEOUT_SECONDS:
             self._guard()
             frame = self.session.screen()
             self.last_frame = frame
             if find_combat_hud(frame) is not None:
-                return True
+                return None
+            now = self.clock()
+            if now - start >= START_CHECK_AFTER_SECONDS:
+                if "开启战斗" not in vision.room_start_hint(self.reader(frame)):
+                    hint_since = None
+                elif hint_since is None:
+                    hint_since = now
+                elif now - hint_since >= NOT_STARTED_CONFIRM_SECONDS:
+                    return "not_started"
             self.session.sleep(POLL_SECONDS)
-        return False
+        return "timeout"
 
     def run(self) -> CombatOutcome:
         with combat_input.exclusive_input(self.task):
@@ -106,7 +122,13 @@ class HotelCombat:
                     logger.exception("failed to release hotel combat left button")
 
     def _run(self) -> CombatOutcome:
-        if not self._wait_for_hud():
+        waiting = self._wait_for_hud()
+        if waiting == "not_started":
+            return CombatOutcome(
+                False, "按 F 后房间仍提示开启战斗，战斗没有开始。",
+                self.last_frame, "not_started",
+            )
+        if waiting is not None:
             return CombatOutcome(
                 False, "开战后未确认简化战斗界面，已停止并松开鼠标。", self.last_frame,
             )
