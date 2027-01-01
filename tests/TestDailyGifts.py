@@ -117,7 +117,7 @@ class FakeGiftWorld:
         if self.place == "profile":
             return Page("locked") if who["locked"] else Page("profile", who["name"], who["level"])
         if self.place == "visitor":
-            return Page("visitor", who["name"], who["level"], button=(970, 475))
+            return Page("visitor", who["name"], who["level"], button=(970, 475), gift_point=(994, 375))
         if self.place in ("bag", "selected"):
             counts = Counts(max(0, 3 - who["received"]), who["shared"])
             cards = tuple(Tile(t["x"], t["liked"], t["usable"], t["tier"])
@@ -536,6 +536,31 @@ class TestGiftFlow(TestCase):
         w.runner._see = Mock(return_value=Page("world"))
         w.runner._leave(Page("bag", A_FU))
         self.assertEqual(w.actions, [(1231,41)])
+
+    def test_late_liked_stock_prevents_restock_even_when_other_gifts_allowed(self):
+        from src.daily_gift_reader import GiftReader
+        w = FakeGiftWorld([person(A_FU, [tile(73, A, owned=3)])])
+        w.place = "bag"
+        full = w.read()
+        empty = replace(full, tiles=())
+        runner = w.runner
+        runner.value = gift_rules.normalize_config(config(**{
+            gift_rules.LIKE_ONLY: False, gift_rules.BUY: True}))
+        runner.reader = GiftReader(templates=Mock())
+        runner.reader.read_bag = Mock(return_value=full)
+        with (patch.object(runner, "_click"), patch.object(runner, "_click_gift_row"),
+              patch.object(runner, "_see", side_effect=[VISITOR, empty])):
+            checked = runner._enter_bag(full, A_FU)
+        self.assertEqual(checked, full)
+        self.assertTrue(runner._recipient(A_FU, checked).liked_owned)
+        runner._verified_bag = empty
+        decision, recipient, recovered = next(runner._decisions(runner.value))
+        self.assertEqual(recovered, full)
+        self.assertTrue(recipient.liked_owned)
+        runner.reader = w
+        self.assertIsNone(runner._serve(decision, recipient, runner.value, recovered))
+        self.assertEqual(w.sent, [(A_FU, A, 3)])
+        self.assertFalse(w.buys)
 
     def test_bag_observation_falls_back_both_ways(self):
         from src.daily_gift_reader import GiftReader
@@ -1256,17 +1281,26 @@ VISITOR = Page("visitor", NAME, 2, button=(970, 475))
 
 from src.daily_gift_reader import parse_counts
 class TestVisitorRecognition(TestCase):
-    def test_visitor_click_without_focus(self):
+    def test_mouse_uses_fresh_unique_label_without_keyboard_focus(self):
         from src.daily_rewards import RewardsError
-        for button, y in [((970, 475), 375), ((970, 450), 400)]:
-            for kind in ("visitor_menu", "visitor"):
-                w = FakeGiftWorld([person(A_FU, [])])
-                menu = replace(VISITOR, kind=kind, button=button)
-                for bad in (replace(menu, level=3), replace(menu, button=None)):
-                    with self.assertRaises(RewardsError):
-                        w.runner._click_gift_row(bad, NAME, 2)
-                w.runner._click_gift_row(menu, NAME, 2)
-                self.assertEqual(w.actions, [(994, y)])
+        for y, exit_y in ((375, 475), (400, 450)):
+            w = FakeGiftWorld([person(A_FU, [])])
+            reader = w.runner.reader = GiftReader(templates=Mock())
+            labels = [("默契等级", 1190, 110), (NAME, 1030, 153), ("离开", 970, exit_y)]
+            if y == 375:
+                labels.append(("更换访客", 980, 423))
+            reader._level = Mock(return_value=2)
+            gift = ("赠送礼物", 981, y + 2)
+            reader.words = lambda frame, x, *args, **kw: [] if x else labels + targets
+            targets = [("赠送礼物", 995, y)]
+            page = reader.read(w.runner._capture(), visitor_menu=True)
+            for targets in ([], [gift, gift], [("赠送礼物", 981, 430)]):
+                with self.assertRaises(RewardsError):
+                    w.runner._click_gift_row(page, NAME, 2)
+                self.assertFalse(w.actions)
+            targets = [gift]
+            w.runner._click_gift_row(page, NAME, 2)
+            self.assertEqual(w.actions, [(981, y + 2)])
 
     def test_visitor_strict_frame_key_fallback(self):
         reader = GiftReader(templates=Mock())
@@ -1287,7 +1321,7 @@ class TestVisitorRecognition(TestCase):
 
         self.assertEqual(read(key, []), VISITOR)
         self.assertIsNone(read([], [("F",893,475)]))
-        self.assertEqual(reader.read(frame, visitor_menu=True), replace(VISITOR,kind="visitor_menu"))
+        self.assertEqual(reader.read(frame, visitor_menu=True), replace(VISITOR,kind="visitor_menu", gift_point=(995, 375)))
         reader.words = lambda frame,x,*args,**kw: key if x == 872 else ([] if x == 865 else labels)
         self.assertEqual(reader.read(frame), VISITOR)
         self.assertEqual(read([], key), VISITOR)

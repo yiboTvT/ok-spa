@@ -131,6 +131,7 @@ class Page:
     stacks: tuple = ()
     limit_left: int | None = None
     amount: int = 1
+    gift_point: tuple = ()
 
     def __post_init__(self):
         # Selected cards preview the future level. It can change between
@@ -294,8 +295,11 @@ class GiftReader(RewardsReader):
                 rows = [[(x, y) for t, x, y in source.words
                          if t == "F" and 865 <= x < 1045 and 352 <= y < 502]
                         for source in (words, menu)]
-                # Menu discovery permits hover only. A real keypress always
-                # requires a separate strict read with F on the gift row.
+                # Mouse targeting uses the unique label center, independent of
+                # keyboard focus. Key input still requires strict F recognition.
+                if visitor_menu and words.point("赠送礼物") != gift:
+                    return None
+                target = gift if visitor_menu else ()
                 kind = "visitor_menu" if visitor_menu else "visitor"
                 if not visitor_menu:
                     if not any(rows):
@@ -321,9 +325,9 @@ class GiftReader(RewardsReader):
 
                 if (at("更换访客", 980, 423, 60, 20) and exit_at(475, 16)
                         and abs(gift[1] - 375) <= 12):
-                    return Page(kind, name, level, button=(970, 475))
+                    return Page(kind, name, level, button=(970, 475), gift_point=target)
                 if exit_at(450, 12) and abs(gift[1] - 400) <= 12:
-                    return Page(kind, name, level, button=(970, 450))
+                    return Page(kind, name, level, button=(970, 450), gift_point=target)
             if at("赠送礼物", 106, 43, 52, 22):
                 if at(name + "今日可接受", 1185, 481, 65, 14):
                     return self._bag(frame, words, name, level)

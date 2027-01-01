@@ -872,23 +872,18 @@ class AutoDailyTask(AutoEstateTask):
         spending_held = False
         if not queue_error and journal_error:
             queue_error = journal_error
-        elif (not queue_error and any(r["enabled"] and r["key"] == "builtin:gifts" for r in rows)
-              and (not journal_state or journal_state.get("active") == "builtin:gifts")):
+        elif not queue_error:
             from src.pending_charges import default_ledger
             from src.gift_recovery import recovery_queue
 
             snapshot = default_ledger().snapshot()
-            if any(r["enabled"] and r["key"] == "builtin:gifts" for r in rows):
+            if journal_state is not None:
+                rows = journal.resume_rows(journal_state)
+            has_gifts = any(r["enabled"] and r["key"] == "builtin:gifts" for r in rows)
+            active = (journal_state or {}).get("active", "")
+            if has_gifts and active in ("", "builtin:gifts"):
                 self._recover_gifts = recovery_queue(rows, journal_state, self.config, snapshot)
-            # A receipt can restrict spending, never select the next run's rows.
-            if snapshot.blocked:
-                spending_held = effective_allow
-                self._gift_buy_after_receipt = (
-                    self._recover_gifts and effective_allow
-                    and self.config.get(gift_rules.CONFIG_KEY_BUY, True) is True)
-                effective_allow = effective_skip_coffee = effective_skip_vine = False
-        elif not queue_error and journal_state is not None:
-            if QueueJournal.active_unresolved(journal_state):
+            if QueueJournal.active_unresolved(journal_state) and not self._recover_gifts:
                 active = journal_state.get("active") or (journal_state.get("pending") or [""])[0]
                 reason = journal_state.get("reason", "")
                 detail = f" at {active}" if active else ""
@@ -899,32 +894,25 @@ class AutoDailyTask(AutoEstateTask):
                     f"{detail}. Confirm the game screen and pending charge ledger, then use "
                     "Confirm and Skip Current in the Daily Tasks page before running again."
                 )
+            elif journal_state is not None and snapshot.blocked and not self._recover_gifts:
+                queue_error = "Resolve pending charge records before resuming the unfinished daily queue."
+            elif snapshot.blocked and effective_allow and not has_gifts:
+                queue_error = "Resolve pending charge records before starting a queue pass with spending allowed."
             else:
-                from src.pending_charges import default_ledger
-
-                if default_ledger().snapshot().blocked:
-                    queue_error = (
-                        "Resolve pending charge records before resuming the unfinished daily queue."
-                    )
-                else:
-                    resume_rows = journal.resume_rows(journal_state)
-                    if not resume_rows:
+                if journal_state is not None:
+                    if rows:
+                        resume = True
+                        resumed_from = str(active or "")
+                    else:
                         journal.clear()
                         journal_state = None
-                    else:
-                        rows = resume_rows
-                        resume = True
-                        resumed_from = str(journal_state.get("active") or "")
-                        effective_allow = False
-                        effective_skip_coffee = False
-                        effective_skip_vine = False
-        elif not queue_error and effective_allow:
-            from src.pending_charges import default_ledger
-
-            if default_ledger().snapshot().blocked:
-                queue_error = (
-                    "Resolve pending charge records before starting a queue pass with spending allowed."
-                )
+                if snapshot.blocked:
+                    spending_held = effective_allow
+                    self._gift_buy_after_receipt = (
+                        self._recover_gifts and effective_allow
+                        and self.config.get(gift_rules.CONFIG_KEY_BUY, True) is True)
+                if resume or snapshot.blocked:
+                    effective_allow = effective_skip_coffee = effective_skip_vine = False
         preflight_error = ""
         if not queue_error and any(row["enabled"] for row in rows):
             preflight_error = self._queue_frame_error()

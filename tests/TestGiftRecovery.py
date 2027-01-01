@@ -104,11 +104,11 @@ class GiftRecovery(unittest.TestCase):
         from src.queue_policy import ALLOW_SPENDING_KEY
         from src import gift_rules
 
-        for mode in ("matched", "no_click", "mismatch", "purchase", "restock", "receipt_buy", "denied"):
+        for mode in ("matched", "no_click", "mismatch", "purchase", "restock", "receipt_buy", "denied", "crash", "skip"):
             with self.subTest(mode=mode):
                 fixture = TestTaskQueueIntegration()
                 self.addCleanup(fixture.doCleanups)
-                rows = [builtin_row("gifts")]
+                rows = [builtin_row("training"), builtin_row("gifts")]
                 task = fixture.make_task(rows)
                 task.config.update(config())
                 task.config[ALLOW_SPENDING_KEY] = True
@@ -117,8 +117,13 @@ class GiftRecovery(unittest.TestCase):
                 task.capture_failure = Mock()
                 journal = QueueJournal()
                 task._queue_journal_override = journal
-                journal.record_run(journal.begin(rows,allow_spending=True),
-                                   [dict(key="builtin:gifts", status="blocked")])
+                state = journal.begin(rows, allow_spending=True)
+                if mode != "crash":
+                    journal.record_run(state, [
+                        dict(key="builtin:training", status="failed" if mode == "skip" else "completed"),
+                        dict(key="builtin:gifts", status="blocked")])
+                    if mode == "skip":
+                        journal.confirm_and_skip_current()
                 if mode in ("restock", "receipt_buy", "denied"):
                     n = int(mode != "restock")
                     w = FakeGiftWorld([person(A_FU, [tile(73,A,owned=1)], received=n, shared=12-n)],
@@ -131,11 +136,20 @@ class GiftRecovery(unittest.TestCase):
                 elif mode == "purchase":
                     w = scenario(kind="gift_purchase")
                 else:
-                    w = scenario(shared=9 if mode == "matched" else 10)
+                    w = scenario(shared=9 if mode in ("matched", "skip", "crash") else 10)
+                from src.daily_queue_runtime import QueueRuntime
+                run_queue = QueueRuntime.run
+                def checked_run(runtime, pending_rows):
+                    self.assertFalse(runtime._allow_spending)
+                    self.assertEqual([row["key"] for row in pending_rows],
+                                     [row["key"] for row in rows] if mode == "crash" else ["builtin:gifts"])
+                    return run_queue(runtime, pending_rows)
+
                 def make_runner(session, **kwargs):
                     self.assertEqual(kwargs["recover_gifts"], mode != "purchase")
                     return GiftRunner(w,w,ledger=w.ledger,clock=lambda:w.time,poll=.5,**kwargs)
-                with patch("src.pending_charges.default_ledger",return_value=w.ledger), \
+                with patch.object(QueueRuntime, "run", checked_run), \
+                        patch("src.pending_charges.default_ledger",return_value=w.ledger), \
                         patch("src.daily_gifts.GiftRunner",side_effect=make_runner), \
                         patch("src.tasks.AutoDailyTask.record_event"), \
                         patch("src.tasks.AutoDailyTask.record_diagnostic"), \
@@ -143,12 +157,12 @@ class GiftRecovery(unittest.TestCase):
                     ok=task.run()
                 self.assertEqual(ok,mode not in ("mismatch","purchase"),mode)
                 self.assertEqual(journal.load()[0] is None,ok)
-                bought = {"restock": 2, "receipt_buy": 1}.get(mode, 0)
+                bought = {"receipt_buy": 1}.get(mode, 0)
                 self.assertEqual(len(w.buys), bought, mode)
                 if bought:
                     self.assertEqual(w.sent, [(A_FU,A,1),(A_FU,A,bought)])
                 else:
-                    self.assertEqual(bool(w.sent),mode in ("no_click","denied"))
+                    self.assertEqual(bool(w.sent),mode in ("no_click","denied","restock"))
                 self.assertTrue(task.config[gift_rules.BUY])
                 if mode=="purchase":
                     self.assertFalse(w.actions)

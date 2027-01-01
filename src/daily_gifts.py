@@ -360,10 +360,16 @@ class GiftRunner(DailyRewardsRunner):
         if (page.kind not in ("visitor", "visitor_menu")
                 or not gift_rules.alike(page.name, name) or page.level != level):
             raise RewardsError("访客页面与同谋档案不一致，已停止。")
-        y = {(970, 475): 375, (970, 450): 400}.get(page.button)
-        if y is None:
-            raise RewardsError("访客菜单布局未知。")
-        self._click(994, y)
+        # Re-read the visible label just before mouse input. F denotes keyboard
+        # focus and may be absent. Never fall back to a fixed point or keypress.
+        frame = self._capture()
+        current = (self.reader.read(frame, visitor_menu=True) if type(self.reader) is GiftReader
+                   else self.reader.read(frame))
+        if (not current or current.kind not in ("visitor", "visitor_menu")
+                or (current.name, current.level, current.button) != (page.name, page.level, page.button)
+                or not current.gift_point):
+            raise RewardsError("未能复核同谋及赠送礼物文字位置，已停止。")
+        self._click(*current.gift_point)
 
     def _enter_bag(self, profile, name):
         self._click(547, 192)
@@ -388,9 +394,12 @@ class GiftRunner(DailyRewardsRunner):
         bag = self._see("bag", timeout=30)
         if bag.name != name or bag.level != profile.level:
             raise RewardsError("赠礼页面与同谋档案不一致，已停止。")
+        return self._check_stock(bag)
+
+    def _check_stock(self, bag):
         if (type(self.reader) is GiftReader and self.value and bag.counts.left
-                and bag.counts.shared and self.value.like_only
-                and not self._recipient(name, bag).liked_owned):
+                and bag.counts.shared and (self.value.like_only or self.value.buy_missing)
+                and not self._recipient(bag.name, bag).liked_owned):
             bag = self._recheck_inventory(bag)
         return bag
 
@@ -909,6 +918,9 @@ class GiftRunner(DailyRewardsRunner):
             bag, self._verified_bag = self._verified_bag, None
             if bag is not None and bag.name != name:
                 raise RewardsError("核销后名单已变化，已停止。")
+            if bag is not None:
+                # Recovery can reuse an open bag without passing through _enter_bag.
+                bag = self._check_stock(bag)
             recipient = self._recipient(name, bag) if bag is not None else None
             profile = None if bag is not None else self._find(name)
             if not value.only and profile is None and bag is None:
