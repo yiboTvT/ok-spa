@@ -132,6 +132,11 @@ class TaskRewardsSession:
             lambda **timing: self.task.click_relative(rx, ry, **timing),
         )
 
+    def move(self, x, y):
+        rx, ry = map_reference_point(x, y, (WIDTH, HEIGHT), self._frame_geometry)
+        self._recheck_click()
+        self.task.move_relative(rx, ry)
+
     def _recheck_click(self):
         """Hover is not consent: stop/pause/focus/input are checked again."""
         if self.stopped():

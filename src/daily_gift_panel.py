@@ -29,8 +29,8 @@ def _describe(value):
         else _tr("可送其他已有赠礼", "other owned gifts allowed")
     buy = _tr("缺少时购买", "buy missing gifts") if value.buy_missing \
         else _tr("不购买", "never buy")
-    preference = _tr("好感优先", "affinity first") if value.preference == rules.PREFER_AFFINITY \
-        else _tr("便宜优先", "cheapest first")
+    preference = _tr("好感优先·仅金色", "gold only") if value.preference == rules.PREFER_AFFINITY \
+        else _tr("便宜优先·仅紫色", "purple only")
     limit = _tr("不限", "unlimited") if value.coin_limit == 0 else f"{value.coin_limit:,}"
     if _tr("是", "yes") == "是":
         text = (
@@ -271,14 +271,14 @@ class GiftDialog(QDialog):
         self.buy_check.setChecked(initial.buy_missing)
         choice_form.addRow(self.buy_check)
         self.preference_combo = QComboBox()
-        self.preference_combo.addItem(_tr("好感优先（同样数量时多花）", "Affinity first (spend more)"),
+        self.preference_combo.addItem(_tr("好感优先（只买、只送金色）", "Affinity first (gold only)"),
                                       rules.PREFER_AFFINITY)
-        self.preference_combo.addItem(_tr("便宜优先（同样数量时少花）", "Cheapest first (spend less)"),
+        self.preference_combo.addItem(_tr("便宜优先（只买、只送紫色）", "Cheapest first (purple only)"),
                                       rules.PREFER_CHEAP)
         self.preference_combo.setCurrentIndex(
             0 if initial.preference == rules.PREFER_AFFINITY else 1
         )
-        choice_form.addRow(_tr("购买偏好", "Purchase preference"), self.preference_combo)
+        choice_form.addRow(_tr("赠礼品质", "Gift tier"), self.preference_combo)
         left.addWidget(choice)
 
         coins = QGroupBox(_tr("古币限制", "Antique coin limits"))

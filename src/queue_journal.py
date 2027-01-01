@@ -234,6 +234,10 @@ class QueueJournal:
             self.clear()
             return None
         updated = deepcopy(state)
+        # A failed earlier row can own "active" while gifts also need review.
+        gift_status = status.get("builtin:gifts", {}).get("status")
+        if gift_status in UNRESOLVED_STATUSES:
+            updated["gift_review"] = True
         updated.update(
             rows=clean,
             pending=pending,
