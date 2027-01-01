@@ -2411,10 +2411,8 @@ msgid ""
 "limit."
 msgstr "在保留古幣和花費上限範圍內，購買缺少的喜愛禮物。"
 
-msgid ""
-"When several baskets buy the same number of gifts: affinity spends more, "
-"cheap spends less."
-msgstr "多個禮盒能買到相同數量禮物時：偏好羈絆花費更多，偏好省錢花費更少。"
+msgid "Affinity buys and sends gold gifts only. Cheap buys and sends purple gifts only."
+msgstr "好感優先只買、只送金色禮物。便宜優先只買、只送紫色禮物。"
 
 msgid "Always keep at least this many antique coins unspent."
 msgstr "始終至少保留這麼多古幣不花費。"

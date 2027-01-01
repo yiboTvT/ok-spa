@@ -203,7 +203,7 @@ This feature has offline tests only: the real shape of the exit dialog, the wait
 
 ## Partner gifts
 
-Gifts use their own settings. There is no gift-tier selection and no legacy purple/gold mode. Turn on `Enable Partner Gifts` (off by default) in the task settings to send and buy gifts; Read Only mode never opens the gift or shop pages. The Daily Tasks gift step must also be enabled in a non-read-only plan.
+Enable partner gifts in a plan with Read Only turned off. With `Gift Only For`, the task stops cycling as soon as the requested name is recognised. A priority order alone still requires a roster scan.
 
 ### Gift settings
 
@@ -213,9 +213,9 @@ Gifts use their own settings. There is no gift-tier selection and no legacy purp
 
 ### Buying and ledger
 
-`Buy Missing Gifts` is on by default; enabling partner gifts authorizes this routine to buy within the limits below. Turn it off to use only gifts already owned. Purchases use the known name of a liked gift and verify the antique-coin shop listing, quantity 1, unit price, balance, and owned count. `Gift Purchase Preference` chooses between equally complete baskets (closer to preferences or cheaper); `Gift Coin Reserve` always keeps at least that many antique coins; `Gift Coin Limit` caps spending in one run (0 means no per-run cap, still bounded by balance and reserve).
+Review spending permissions before enabling purchases. Turn off `Buy Missing Gifts` to use inventory only. Cheapest first buys and gives purple items only. Affinity first buys and gives gold items only. The task gives matching inventory first, groups shortages into one shop visit and revisits partners afterwards. Without heart-marked stock it can match shop items against [partner preferences](https://sp.csxylic.com/acquaintances/).
 
-Each purchase first records a pending entry, then clicks and verifies the exact coin-balance and owned-count changes before clearing it. Multiple pieces are bought one by one with separate entries; buying several in one transaction is not assumed. An unconfirmed receipt keeps the entry pending and blocks later spending in the same group, without retrying a gift or purchase. If no liked gift is already owned, the task cannot know what to buy and reports that it skipped buying.
+`Gift Coin Limit` caps the total spent across all partners in one run. Set it to 0 to remove only the per-run cap. The task keeps `Gift Coin Reserve` and limits purchases to 12 items and 120,000 coins per game day, resetting at 04:00 UTC+8. Orders contain one to three identical items. Each increment requires a matching quantity and total. A pending record precedes confirmation. Batch purchases require a matching reward and debit. Single-item stock screens require exact stock and balance changes. An uncertain receipt blocks repeat orders.
 
 ### Progress and migration
 

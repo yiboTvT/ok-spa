@@ -43,6 +43,7 @@ CONFIG_KEY_LIKE_ONLY = "Only Liked Gifts"
 CONFIG_KEY_BUY = "Buy Missing Gifts"
 CONFIG_KEY_PREFERENCE = "Gift Purchase Preference"
 CONFIG_KEY_RESERVE = "Gift Coin Reserve"
+DAILY_COIN_CAP = 120_000
 CONFIG_KEY_LIMIT = "Gift Coin Limit"
 CONFIG_KEY_ORDER = "Gift Recipient Order"
 
@@ -172,8 +173,8 @@ DESCRIPTIONS: dict[str, str] = {
         "spending limit."
     ),
     CONFIG_KEY_PREFERENCE: (
-        "When several baskets buy the same number of gifts: affinity spends "
-        "more, cheap spends less."
+        "Affinity buys and sends gold gifts only. Cheap buys and sends "
+        "purple gifts only."
     ),
     CONFIG_KEY_RESERVE: "Always keep at least this many antique coins unspent.",
     CONFIG_KEY_LIMIT: "At most this many antique coins per run; 0 means unlimited.",
@@ -767,10 +768,11 @@ def plan_purchase_for(
     *,
     spent: int = 0,
 ) -> PurchasePlan:
-    """Purchase plan using the configured budget, reserve, limit and preference."""
+    """Only the selected exchange tier is eligible, even with a short budget."""
+    tier_price = 2000 if config.preference == PREFER_CHEAP else 10000
     return plan_purchase(
         liked,
-        goods,
+        (good for good in goods if good.price == tier_price),
         need,
         purchase_budget(config, coins, spent=spent),
         config.preference,
