@@ -725,7 +725,9 @@ class AutoDailyTask(AutoEstateTask):
             }
             overrides.update(getattr(self, "_queue_row_overrides", {}) or {})
             effective = ConfigOverrides(self.config, overrides)
-            return GiftRunner(TaskRewardsSession(self)).run(effective)
+            return GiftRunner(TaskRewardsSession(self),
+                              recover_gifts=getattr(self, "_recover_gifts", False),
+                              buy_after_receipt=getattr(self, "_gift_buy_after_receipt", False) is True).run(effective)
         if kind == "training":
             report, result = self._run_training()
             confirmed = getattr(report, "confirmed_runs", None)
@@ -865,10 +867,23 @@ class AutoDailyTask(AutoEstateTask):
         effective_allow = option_enabled(self.config, ALLOW_SPENDING_KEY)
         effective_skip_coffee = option_enabled(self.config, SKIP_COFFEE_REWARD_KEY)
         effective_skip_vine = option_enabled(self.config, SKIP_RED_VINE_LOSS_KEY)
+        self._recover_gifts = False
+        self._gift_buy_after_receipt = False
+        spending_held = False
         if not queue_error and journal_error:
             queue_error = journal_error
-        elif not queue_error and journal_state is not None:
-            if QueueJournal.active_unresolved(journal_state):
+        elif not queue_error:
+            from src.pending_charges import default_ledger
+            from src.gift_recovery import recovery_queue
+
+            snapshot = default_ledger().snapshot()
+            if journal_state is not None:
+                rows = journal.resume_rows(journal_state)
+            has_gifts = any(r["enabled"] and r["key"] == "builtin:gifts" for r in rows)
+            active = (journal_state or {}).get("active", "")
+            if has_gifts and active in ("", "builtin:gifts"):
+                self._recover_gifts = recovery_queue(rows, journal_state, self.config, snapshot)
+            if QueueJournal.active_unresolved(journal_state) and not self._recover_gifts:
                 active = journal_state.get("active") or (journal_state.get("pending") or [""])[0]
                 reason = journal_state.get("reason", "")
                 detail = f" at {active}" if active else ""
@@ -879,32 +894,25 @@ class AutoDailyTask(AutoEstateTask):
                     f"{detail}. Confirm the game screen and pending charge ledger, then use "
                     "Confirm and Skip Current in the Daily Tasks page before running again."
                 )
+            elif journal_state is not None and snapshot.blocked and not self._recover_gifts:
+                queue_error = "Resolve pending charge records before resuming the unfinished daily queue."
+            elif snapshot.blocked and effective_allow and not has_gifts:
+                queue_error = "Resolve pending charge records before starting a queue pass with spending allowed."
             else:
-                from src.pending_charges import default_ledger
-
-                if default_ledger().snapshot().blocked:
-                    queue_error = (
-                        "Resolve pending charge records before resuming the unfinished daily queue."
-                    )
-                else:
-                    resume_rows = journal.resume_rows(journal_state)
-                    if not resume_rows:
+                if journal_state is not None:
+                    if rows:
+                        resume = True
+                        resumed_from = str(active or "")
+                    else:
                         journal.clear()
                         journal_state = None
-                    else:
-                        rows = resume_rows
-                        resume = True
-                        resumed_from = str(journal_state.get("active") or "")
-                        effective_allow = False
-                        effective_skip_coffee = False
-                        effective_skip_vine = False
-        elif not queue_error and effective_allow:
-            from src.pending_charges import default_ledger
-
-            if default_ledger().snapshot().blocked:
-                queue_error = (
-                    "Resolve pending charge records before starting a queue pass with spending allowed."
-                )
+                if snapshot.blocked:
+                    spending_held = effective_allow
+                    self._gift_buy_after_receipt = (
+                        self._recover_gifts and effective_allow
+                        and self.config.get(gift_rules.CONFIG_KEY_BUY, True) is True)
+                if resume or snapshot.blocked:
+                    effective_allow = effective_skip_coffee = effective_skip_vine = False
         preflight_error = ""
         if not queue_error and any(row["enabled"] for row in rows):
             preflight_error = self._queue_frame_error()
@@ -940,6 +948,10 @@ class AutoDailyTask(AutoEstateTask):
         results = list(outcome.results) if outcome is not None else []
         records = list(outcome.records) if outcome is not None else []
         notices = list(outcome.notices) if outcome is not None else []
+        if spending_held and outcome is not None:
+            notices.append("启动时账本有待核记录，其他消费暂停。赠礼仅在核销后按授权补购。")
+        self._gift_buy_after_receipt = False
+        self._recover_gifts = False
         if resume and outcome is not None:
             notices.append("Resumed the unfinished daily queue from the next pending row with spending and reward skipping off.")
             if resumed_from:

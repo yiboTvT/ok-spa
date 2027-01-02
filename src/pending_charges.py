@@ -4,7 +4,7 @@ A stamina-spending click can succeed while its receipt is lost (window focus
 changed, OCR read failed, process killed).  Keeping that uncertainty in memory
 would forget it on restart and let the next run spend stamina again.  This
 module records the planned charge on disk *before* the click is sent and only
-a verified receipt - or an explicit single-record archive by the player -
+a verified receipt, explicit player review or daily gift rollover
 removes it from the pending list.  Archived records are kept, and there is
 deliberately no bulk clear operation.
 
@@ -33,7 +33,7 @@ import time
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
@@ -389,6 +389,51 @@ class PendingChargeLedger:
         receipt or manual review, never a silent rollback.
         """
         return self._archive(record_id, resolution="withdrawn_before_send", note="", now=now)
+
+    def confirm_gift_receipt(self, expected, partner, left, shared, *, now=None):
+        """Recheck the exact pending snapshot and day under the ledger lock."""
+        from src.gift_recovery import dispatched_gift, receipt_detail
+        with self._lock:
+            stamp = time.time() if now is None else now
+            row = dispatched_gift(self.snapshot())
+            if row is None or row != expected:
+                return False
+            info = receipt_detail(row, stamp)
+            if not info or (partner, left, shared) != (
+                    info["partner"], info["remaining_after"], info["shared_after"]):
+                return False
+            return self._archive(row["id"], resolution="confirmed",
+                                 note="同日赠礼双帧核对个人及共享剩余次数", now=stamp)
+
+    def archive_previous_gifts(self, *, now=None):
+        """Only dispatched daily gifts expire. Never infer a successful receipt."""
+        stamp = time.time() if now is None else now
+        zone = timezone(timedelta(hours=8))
+        current = datetime.fromtimestamp(stamp, zone)
+        reset = current.replace(hour=4, minute=0, second=0, microsecond=0)
+        if current < reset:
+            reset -= timedelta(days=1)
+        archived = []
+        with self._lock:
+            state, problem = self._load()
+            if problem is not None:
+                return ()
+            for row in state["pending"]:
+                if (row.get("kind"), row.get("group"), row.get("phase")) != (
+                        "partner_gift", "partner_gifts", "dispatched"):
+                    continue
+                try:
+                    sent = datetime.fromisoformat(row["dispatched_at"])
+                    created = datetime.fromisoformat(row["created_at"])
+                    if not (created <= sent < reset and
+                            int(row["created_ts"]) == int(created.timestamp())):
+                        continue
+                except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                    continue
+                if self._archive(row["id"], resolution="daily_reset_unverified",
+                                 note="UTC+8 04:00 跨日，赠礼结果未确认", now=stamp):
+                    archived.append(row["id"])
+        return tuple(archived)
 
     def archive_manually(self, record_id: str, *, note: str = "",
                          now: float | None = None) -> bool:
