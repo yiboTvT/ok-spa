@@ -5202,5 +5202,110 @@ class TestTrainingFinishedReward(unittest.TestCase):
                              for call in flow.calls))
 
 
+    def test_goto_list_nav_hub_fallback_recovers_menu_to_world_and_opens_list(self):
+        """Integration: goto_list entry timeout -> _recover_entry_to_world (_NavSession + make_hit) -> list."""
+        from ok import Box
+
+        prep = Scene("prep", (352, 424), energy=90)
+        target = Scene("list", (1240, 145), energy=90)
+        ocr_calls = {"n": 0}
+
+        class _RecoveryOcrTask:
+            def ocr(self, frame=None, threshold=0.75, **kwargs):
+                ocr_calls["n"] += 1
+                if ocr_calls["n"] == 1:
+                    return [
+                        Box(100, 100, 120, 40, 0.95, "城中动向"),
+                        Box(100, 200, 120, 40, 0.95, "背包"),
+                    ]
+                return [
+                    Box(100, 60, 40, 40, 0.95, "H"),
+                    Box(1780, 60, 60, 40, 0.95, "ESC"),
+                ]
+
+        non_black = np.zeros((720, 1280, 3), dtype=np.uint8)
+        non_black[:, :640] = 60
+        non_black[:, 640:] = 190
+        clock = _FakeClock()
+
+        class _NavFlowSession(_FlowSession):
+            def capture(self):
+                return non_black
+
+        session = _NavFlowSession()
+        recovered_pages = [
+            Scene("world"), Scene("world"),
+            prep, prep, prep, target, target,
+        ]
+        state = {"phase": "before_recover", "idx": 0}
+
+        flow = TrainingFlow(
+            _RecoveryOcrTask(), session, "实战锻炼", lambda: None,
+            clock=clock, sleep=clock.sleep,
+            entry_recovery=lambda: None,
+        )
+
+        def fake_sample(reward=False, in_run=False):
+            if state["phase"] == "before_recover":
+                return Scene("claim")
+            i = min(state["idx"], len(recovered_pages) - 1)
+            state["idx"] += 1
+            return recovered_pages[i]
+
+        flow.sample = fake_sample
+        orig_recover = flow._recover_entry_to_world
+
+        def wrapped_recover():
+            res = orig_recover()
+            state["phase"] = "after_recover"
+            return res
+
+        flow._recover_entry_to_world = wrapped_recover
+        selected = flow.goto_list()
+        self.assertEqual(selected, target)
+        self.assertGreaterEqual(ocr_calls["n"], 2)
+        self.assertIn("esc", session.keys)
+        self.assertIn("f2", session.keys)
+
+    def test_goto_list_nav_hub_fallback_never_presses_back_on_unknown_or_english_danger(self):
+        """Integration: UNKNOWN and English dangerous modal halt with zero Back/click inputs."""
+        from ok import Box
+        from src.nav_hub import NavHubError
+
+        non_black = np.zeros((720, 1280, 3), dtype=np.uint8)
+        non_black[:, :640] = 60
+        non_black[:, 640:] = 190
+        for label, ocr_boxes in (
+            ("unknown", []),
+            ("english_danger", [
+                Box(600, 400, 300, 50, 0.95, "Confirm Purchase"),
+                Box(500, 700, 120, 40, 0.95, "Cancel"),
+                Box(900, 700, 120, 40, 0.95, "Confirm"),
+            ]),
+        ):
+            with self.subTest(case=label):
+                clock = _FakeClock()
+
+                class _CaseTask:
+                    def ocr(self, frame=None, threshold=0.75, **kwargs):
+                        return ocr_boxes
+
+                class _CaseSession(_FlowSession):
+                    def capture(self):
+                        return non_black
+
+                session = _CaseSession()
+                flow = TrainingFlow(
+                    _CaseTask(), session, "实战锻炼", lambda: None,
+                    clock=clock, sleep=clock.sleep,
+                    entry_recovery=lambda: None,
+                )
+                flow.sample = lambda reward=False, in_run=False: Scene("claim")
+                with self.assertRaises(NavHubError):
+                    flow.goto_list()
+                self.assertEqual(session.keys, [])
+                self.assertEqual(session.clicks, [])
+
+
 if __name__ == "__main__":
     unittest.main()

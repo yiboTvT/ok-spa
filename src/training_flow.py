@@ -62,6 +62,7 @@ from src.frame_geometry import (
 from src.input_guard import is_background_interaction, is_foreground_interaction
 from src.held_inputs import register_pause_listener
 from src import keybindings
+from src import nav_hub
 from src.blocking_dialogs import detect_blocking_dialog
 from src.game_language import canonicalize_text_for_task, english_ocr_fallback_enabled
 from src.runtime_clock import timing_paused
@@ -1370,6 +1371,10 @@ class _RewardTimeout(RuntimeError):
     """A deadline elapsed before an input or while waiting for a frame."""
 
 
+class _EntryNotConfirmedError(RuntimeError):
+    """Raised when initial entry wait cannot confirm a known training page."""
+
+
 class TrainingFlow:
     """Drive one training run from a confirmed page to a verified reward page."""
 
@@ -1827,6 +1832,57 @@ class TrainingFlow:
             deadline = self.clock() + _FINISHED_TURN_WAIT
 
     # ---- navigation ------------------------------------------------------
+    def _recover_entry_to_world(self):
+        """Run one bounded nav_hub recovery before retrying entry detection."""
+        flow = self
+
+        class _NavSession:
+            def capture(self):
+                return flow._capture()
+
+            def screen(self):
+                return flow._capture()
+
+            def press(self, key):
+                flow._press(key)
+
+            def click(self, x, y):
+                flow._click((x, y))
+
+            def sleep(self, seconds):
+                flow._sleep(seconds)
+
+            def log(self, message):
+                flow._report_navigation(message)
+
+        ocr_method = getattr(self.task, "ocr", None)
+
+        def _ocr(frame):
+            if not callable(ocr_method):
+                return ()
+            try:
+                return ocr_method(
+                    frame=frame, threshold=0.75, log=False, screenshot=False,
+                ) or ()
+            except TypeError:
+                try:
+                    return ocr_method(frame=frame, log=False, screenshot=False) or ()
+                except TypeError:
+                    return ocr_method(frame=frame) or ()
+
+        try:
+            return nav_hub.recover_to_world(
+                _NavSession(),
+                ocr_fn=_ocr,
+                hit_factory=make_hit,
+                step_timeout=12.0,
+                loading_timeout=20.0,
+                guard=self.guard,
+                clock=self.clock,
+            )
+        except nav_hub.NavHubError as exc:
+            raise nav_hub.NavHubError(f"历练入口安全回退失败：{exc}") from exc
+
     def goto_list(self):
         """Navigate from world/menu/roam/training pages to the target card list."""
         follow = self.target is None
@@ -1839,9 +1895,24 @@ class TrainingFlow:
             "world", "menu", "roam", "travel", "open_prompt",
             "difficulty", "enter", "battle", "result",
         } | panel_pages
-        view = self.wait(
-            entry_pages | {"gate_walk"}, 8,
-            reason="未确认历练入口或下一页", recover_entry=True)
+        try:
+            try:
+                view = self.wait(
+                    entry_pages | {"gate_walk"}, 8,
+                    reason="未确认历练入口或下一页", recover_entry=True)
+            except RuntimeError as exc:
+                if str(exc) == "未确认历练入口或下一页":
+                    raise _EntryNotConfirmedError(str(exc)) from exc
+                raise
+        except _EntryNotConfirmedError:
+            # Unknown page or unexpected overlay: try one bounded safe recovery
+            # via nav_hub, then re-verify an entry page before failing.
+            self._recover_entry_to_world()
+            view = self.wait(
+                entry_pages | {"gate_walk"}, 8,
+                reason="安全回退至大世界后仍未确认历练入口或下一页",
+                recover_entry=False,
+            )
         for _ in range(8):
             if view.page == "result":
                 # A previous run may have finished on the result page before
@@ -2294,14 +2365,12 @@ class TrainingFlow:
                             # the simplified-mode HUD this flow was built for.
                             prompt = self._read_blocking_dialog(frame)
                             next_dialog_check = now + .25
-                            if prompt is not None:
+                            # Inside combat, only cancel mode_switch prompts;
+                            # never auto-click login_reward claim overlays mid-fight.
+                            if prompt is not None and prompt.kind == "mode_switch":
                                 if dialog_clicks >= 2:
-                                    dialog_name = {
-                                        "mode_switch": "「模式切换」确认框",
-                                        "login_reward": "登录奖励弹窗",
-                                    }.get(prompt.kind, prompt.kind)
                                     raise RuntimeError(
-                                        f"历练战斗被{dialog_name}遮挡，点击「{prompt.label}」后仍未关闭；"
+                                        f"历练战斗被「模式切换」确认框遮挡，点击「{prompt.label}」后仍未关闭；"
                                         "已释放攻击输入"
                                     )
                                 self._click((round(prompt.x * 1920),
