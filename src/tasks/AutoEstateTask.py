@@ -1,4 +1,5 @@
 """Foreground-only, one-pass check/claim of City Estate ordinary income."""
+import math
 import time
 
 from ok import Logger
@@ -11,7 +12,7 @@ from src.daily_navigation import (BACK as NAV_BACK, MENU as NAV_MENU, PageObserv
                                   return_home)
 from src.estate import (ASSIST, CITY, ESTATE, HOME, INCOME, MENU, ONE_KEY, REPORT, UNKNOWN,
                         EstateAction, EstateRun, delta)
-from src.estate_reader import REF_HEIGHT, REF_WIDTH, EstateReader
+from src.estate_reader import DEFAULT_FRAME_TIMEOUT, REF_HEIGHT, REF_WIDTH, EstateReader
 from src.frame_geometry import map_reference_point
 from src.input_timing import KEY_HOLD_SECONDS
 from src.diagnostic_log import record_diagnostic
@@ -24,7 +25,34 @@ from src.task_control import is_task_cancel, task_is_disabled
 logger = Logger.get_logger(__name__)
 
 # The rest of the app is 16:10 capable; this calibrated panel reader is 16:9 only.
-FATAL_READER_REASONS = {"aspect", "capture"}
+FATAL_READER_REASONS = {"aspect", "capture", "capture_timeout"}
+_SKIP_RECOVERY_REASONS = {"capture_timeout"}
+
+
+def _resolve_frame_timeout(config) -> float:
+    """Return a positive finite wall-clock frame timeout from task config."""
+    candidates = [DEFAULT_FRAME_TIMEOUT]
+    for key in ("Navigation Timeout (s)", "Step Timeout (s)", "Loading Timeout (s)"):
+        raw = config.get(key) if isinstance(config, dict) else None
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val) and val > 0.0:
+            candidates.append(val)
+    return min(candidates)
+
+
+def _reader_error_message(reason):
+    if reason == "aspect":
+        return ("The captured client area is not 16:9; this calibrated estate reader "
+                "stopped without input.")
+    if reason == "capture_timeout":
+        return ("Timed out waiting for a game frame; stopped without input "
+                "(capture_timeout).")
+    return f"Could not read a frame cleanly; stopped without input ({reason})."
 
 # The shared recovery works with page ids supplied by each task.  Only the
 # ordinary back key (or the shared dismiss for known overlays) may be used here;
@@ -147,7 +175,12 @@ class AutoEstateTask(ForegroundGuard, MyBaseTask):
             fresh = None
         else:
             fresh = self._observe()
+            if fresh.reason == "stopped":
+                run.abort("stopped", "The task was stopped before an action could be confirmed.")
+                return False
             if fresh.reason in FATAL_READER_REASONS or fresh.reason.startswith("reader_error"):
+                if fresh.reason in _SKIP_RECOVERY_REASONS:
+                    self._skip_recovery = True
                 run.abort("reader_error", f"Could not recheck the click on a fresh frame ({fresh.reason}); "
                           "no input was sent.")
                 return False
@@ -214,7 +247,12 @@ class AutoEstateTask(ForegroundGuard, MyBaseTask):
                 return None
             attempts += 1
             fresh = self._observe()
+            if fresh.reason == "stopped":
+                run.abort("stopped", "The task was stopped before an action could be confirmed.")
+                return None
             if fresh.reason in FATAL_READER_REASONS or fresh.reason.startswith("reader_error"):
+                if fresh.reason in _SKIP_RECOVERY_REASONS:
+                    self._skip_recovery = True
                 run.abort("reader_error", f"Could not recheck the click on a fresh frame ({fresh.reason}); "
                           "no input was sent.")
                 return None
@@ -321,7 +359,12 @@ class AutoEstateTask(ForegroundGuard, MyBaseTask):
         return result
 
     def run(self):
-        self._reader = EstateReader(self, float(self.config.get("OCR Threshold", 0.75)))
+        frame_timeout = _resolve_frame_timeout(self.config)
+        self._reader = EstateReader(
+            self,
+            float(self.config.get("OCR Threshold", 0.75)),
+            frame_timeout=frame_timeout,
+        )
         run = EstateRun(
             self._now(),
             navigate_timeout=float(self.config.get("Navigation Timeout (s)", 30.0)),
@@ -330,18 +373,20 @@ class AutoEstateTask(ForegroundGuard, MyBaseTask):
             read_only=bool(self.config.get("Read Only (No Claim)", True)),
             accept_one_extra=bool(self.config.get("Accept One Extra Column", False)),
         )
+        self._skip_recovery = False
         try:
             while not run.finished:
                 if self._is_stopped():
                     run.abort("stopped", "The task was stopped before an action could be confirmed.")
                     break
                 reading = self._observe()
+                if reading.reason == "stopped":
+                    run.abort("stopped", "The task was stopped before an action could be confirmed.")
+                    break
                 if reading.reason in FATAL_READER_REASONS or reading.reason.startswith("reader_error"):
-                    message = ("The captured client area is not 16:9; this calibrated estate reader "
-                               "stopped without input." if reading.reason == "aspect" else
-                               "Could not read a frame cleanly; stopped without input "
-                               f"({reading.reason}).")
-                    run.abort("reader_error", message)
+                    if reading.reason in _SKIP_RECOVERY_REASONS:
+                        self._skip_recovery = True
+                    run.abort("reader_error", _reader_error_message(reading.reason))
                     break
                 action = run.tick(reading, self._now())
                 if action is not None:
@@ -362,7 +407,15 @@ class AutoEstateTask(ForegroundGuard, MyBaseTask):
         if run.outcome != "stopped" and self._is_stopped():
             run.abort("stopped", "The task was stopped before the final report.")
         if not run.home:
-            self._return_to_safe_page(run)
+            if run.outcome == "stopped":
+                pass
+            elif self._skip_recovery:
+                run.notes.append(
+                    "Skipped shared recovery because frame capture timed out; "
+                    "no cleanup input was sent."
+                )
+            else:
+                self._return_to_safe_page(run)
         if run.outcome != "stopped" and self._is_stopped():
             run.abort("stopped", "The task was stopped before the final report.")
         self._report(run)

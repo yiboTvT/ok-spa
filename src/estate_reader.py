@@ -4,7 +4,11 @@ All search rectangles and click points are expressed on a 1920x1080 reference
 client area. They still need a first run on this repository's real game capture
 before the claim option is enabled. The reader never invents missing numbers.
 """
+import inspect
+import logging
 import re
+import threading
+import time
 from unicodedata import normalize
 
 import cv2
@@ -20,6 +24,52 @@ from src.frame_geometry import (
     geometry_of,
     resize_reference,
 )
+from src.runtime_clock import timing_paused
+from src.task_control import task_is_disabled
+
+DEFAULT_FRAME_TIMEOUT = 6.0
+_FRAME_POLL_INTERVAL = 0.05
+
+
+def _task_stopped(task):
+    if task_is_disabled(task):
+        return True
+    exit_is_set = getattr(task, "exit_is_set", None)
+    if callable(exit_is_set):
+        try:
+            return bool(exit_is_set())
+        except Exception:
+            return False
+    return False
+
+
+def _resolve_next_frame(task):
+    next_frame = getattr(task, "next_frame", None)
+    executor = getattr(task, "executor", None)
+    exec_next = getattr(executor, "next_frame", None) if executor is not None else None
+    if callable(next_frame):
+        cls_fn = getattr(type(task), "next_frame", None)
+        is_instance_override = "next_frame" in getattr(task, "__dict__", {})
+        if (not is_instance_override
+                and getattr(cls_fn, "__module__", "") == "ok.task.task"
+                and callable(exec_next)):
+            return exec_next
+        return next_frame
+    if callable(exec_next):
+        return exec_next
+    return None
+
+
+def _accepts_time_out(fn):
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get("time_out")
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 INCOME_BUTTON = (317, 96, 428, 129)
 CITY_BUTTON = (318, 552, 507, 623)
@@ -40,11 +90,71 @@ def client(frame):
         image = client_area(frame, inset_sides=True)
     except FrameGeometryError:
         return None
+    shrink = image.shape[1] > REF_WIDTH or image.shape[0] > REF_HEIGHT
     return resize_reference(
         image[:, :, :3],
-        interpolation=cv2.INTER_CUBIC,
+        interpolation=cv2.INTER_AREA if shrink else cv2.INTER_CUBIC,
         always=True,
     )
+
+
+_LOGGER = logging.getLogger(__name__)
+_UID_REDACT_RE = re.compile(r"(?i)UID\s*[:：]?\s*\d+")
+_UID_LABEL_RE = re.compile(r"(?i)^UID\s*[:：]?$")
+_PURE_DIGITS_RE = re.compile(r"^\d{5,}$")
+_WALLET_REGION = (1420, 25, 1740, 110)
+_WALLET_PRIMARY_SLOTS = ((1460, 1587), (1612, 1735))
+_WALLET_FALLBACK_SLOTS = ((1440, 1600), (1600, 1755))
+_WALLET_PRIMARY_Y = (39, 82)
+_WALLET_FALLBACK_Y = (34, 88)
+
+
+def _format_wallet_diag(words):
+    raw_list = list(words or ())
+    uid_label_centers = []
+    for box in raw_list:
+        raw_text = str(getattr(box, "name", "") or "").strip()
+        if _UID_LABEL_RE.match(raw_text) or (
+            "uid" in raw_text.lower() and not _UID_REDACT_RE.search(raw_text)
+        ):
+            uid_label_centers.append(_center(box))
+
+    cleaned = []
+    prev_was_uid_label = False
+    for box in raw_list:
+        raw_text = str(getattr(box, "name", "") or "")
+        cx, cy = _center(box)
+        stripped = raw_text.strip()
+        is_uid_label = bool(
+            _UID_LABEL_RE.match(stripped)
+            or ("uid" in stripped.lower() and not _UID_REDACT_RE.search(stripped))
+        )
+        if _UID_REDACT_RE.search(raw_text):
+            text = _UID_REDACT_RE.sub("UID:****", raw_text)
+        elif is_uid_label:
+            text = "UID:****"
+        elif _PURE_DIGITS_RE.match(stripped) and (
+            prev_was_uid_label
+            or any(
+                abs(cy - uy) <= 28 and 0 <= (cx - ux) <= 240
+                for ux, uy in uid_label_centers
+            )
+        ):
+            text = "****"
+        else:
+            text = raw_text
+        cleaned.append(f"{text}@({round(cx)},{round(cy)})")
+        prev_was_uid_label = is_uid_label
+    return cleaned
+
+
+def _fill_balance(balance, words, slots, top, bottom):
+    left_val, right_val = balance
+    if left_val is None:
+        left_val = numbers(words, slots[0][0], top, slots[0][1], bottom)
+    if right_val is None:
+        right_val = numbers(words, slots[1][0], top, slots[1][1], bottom)
+    return (left_val, right_val)
 
 
 def _unique(items):
@@ -104,10 +214,13 @@ class EstateReader:
     ``task`` needs ``ocr(frame=..., threshold=...)`` and ``next_frame()``.
     """
 
-    def __init__(self, task, threshold=0.75):
+    def __init__(self, task, threshold=0.75, frame_timeout=DEFAULT_FRAME_TIMEOUT):
         self.task = task
         self.threshold = float(threshold)
+        self.frame_timeout = max(0.0, float(frame_timeout))
         self.last_geometry = None
+        self.last_wallet_diag = ()
+        self._capture_inflight = None
 
     def _scan(self, image, x, y, right, bottom, zoom=2, pad=False):
         part = image[y:bottom, x:right]
@@ -134,21 +247,200 @@ class EstateReader:
         return EstateReading(EstateView(REPORT),
                              {ONE_KEY: button_point(buttons, ONE_KEY, ONE_KEY_REGION)})
 
-    def read(self, frame=None):
+    def _capture_frame(self, timeout=None):
+        """Fetch one frame with a pause-aware active timeout and stop guard."""
+        task = self.task
+        if _task_stopped(task):
+            return None, "stopped"
+        limit = self.frame_timeout if timeout is None else max(0.0, float(timeout))
+        if limit <= 0.0:
+            if _task_stopped(task):
+                return None, "stopped"
+            return None, "capture_timeout"
+
+        def _wait_unpaused():
+            while timing_paused(task):
+                if _task_stopped(task):
+                    return False
+                time.sleep(_FRAME_POLL_INTERVAL)
+            return not _task_stopped(task)
+
+        def _wait_event(done_event, remaining_budget):
+            last_tick = time.monotonic()
+            while True:
+                if _task_stopped(task):
+                    self._capture_inflight = None
+                    return "stopped", remaining_budget
+                if timing_paused(task):
+                    if not _wait_unpaused():
+                        self._capture_inflight = None
+                        return "stopped", remaining_budget
+                    last_tick = time.monotonic()
+                    continue
+                if done_event.is_set():
+                    return "ready", remaining_budget
+                now = time.monotonic()
+                remaining_budget -= max(0.0, now - last_tick)
+                last_tick = now
+                if remaining_budget <= 0.0:
+                    return "capture_timeout", 0.0
+                if done_event.wait(timeout=min(_FRAME_POLL_INTERVAL, remaining_budget)):
+                    return "ready", remaining_budget
+
+        # Wait out pause without consuming the active frame timeout budget so
+        # focus loss or manual pause never turns into a terminal failure.
+        if not _wait_unpaused():
+            return None, "stopped"
+
+        remaining = limit
+        # Avoid spawning extra daemon threads if an earlier capture is still hung.
+        inflight = self._capture_inflight
+        if inflight is not None:
+            status, remaining = _wait_event(inflight["done"], remaining)
+            if status != "ready":
+                return None, status
+            self._capture_inflight = None
+            if _task_stopped(task):
+                return None, "stopped"
+
+        if not _wait_unpaused():
+            return None, "stopped"
+        fetch = _resolve_next_frame(task)
+        if fetch is None:
+            return None, "capture"
+        if remaining <= 0.0:
+            return None, "capture_timeout"
+        pass_timeout = _accepts_time_out(fetch)
+        done = threading.Event()
+        outcome = {}
+
+        def _worker():
+            try:
+                if pass_timeout:
+                    outcome["frame"] = fetch(time_out=remaining)
+                else:
+                    outcome["frame"] = fetch()
+            except BaseException as exc:
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=_worker, name="estate-frame-capture", daemon=True)
+        self._capture_inflight = {"done": done, "thread": thread}
+        thread.start()
+
+        status, remaining = _wait_event(done, remaining)
+        if status != "ready":
+            return None, status
+        self._capture_inflight = None
+
+        error = outcome.get("error")
+        if error is not None:
+            raise error
+        frame = outcome.get("frame")
         if frame is None:
-            frame = self.task.next_frame()
+            return None, "capture"
+        return frame, ""
+
+    def read(self, frame=None, timeout=None):
         if frame is None:
-            return EstateReading(EstateView(), reason="capture")
+            frame, reason = self._capture_frame(timeout=timeout)
+            if frame is None:
+                return EstateReading(EstateView(), reason=reason or "capture")
         image = client(frame)
         if image is None:
             return EstateReading(EstateView(), reason="aspect")
         self.last_geometry = geometry_of(image)
         try:
-            return self._read_client(image)
+            return self._read_client(image, raw_frame=frame)
         except (cv2.error, IndexError, ValueError) as error:
             return EstateReading(EstateView(), reason=f"reader_error:{type(error).__name__}")
 
-    def _read_client(self, image):
+    def _scan_raw_wallet(self, raw_frame):
+        """Crop wallet directly from a sub-1080p client frame to avoid 3.75x blur."""
+        try:
+            raw_client = client_area(raw_frame, inset_sides=True)
+        except FrameGeometryError:
+            return ()
+        if raw_client.ndim != 3 or raw_client.shape[2] < 3:
+            return ()
+        rh, rw = raw_client.shape[:2]
+        if rw <= 0 or rh <= 0 or rw >= REF_WIDTH:
+            return ()
+        sx, sy = rw / REF_WIDTH, rh / REF_HEIGHT
+        x0 = max(0, int(round(_WALLET_REGION[0] * sx)))
+        y0 = max(0, int(round(_WALLET_REGION[1] * sy)))
+        x1 = min(rw, int(round(_WALLET_REGION[2] * sx)))
+        y1 = min(rh, int(round(_WALLET_REGION[3] * sy)))
+        if x1 <= x0 or y1 <= y0:
+            return ()
+        part = raw_client[y0:y1, x0:x1, :3]
+        dx, dy = 10, 5
+        zoom = 2.0
+        bordered = cv2.copyMakeBorder(part, dy, dy, dx, dx, cv2.BORDER_REPLICATE)
+        scaled = cv2.resize(bordered, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC)
+        found = []
+        for box in self.task.ocr(frame=scaled, threshold=self.threshold) or ():
+            text = "".join(normalize("NFKC", box.name or "").split())
+            found.append(Box(
+                (x0 - dx + box.x / zoom) / sx,
+                (y0 - dy + box.y / zoom) / sy,
+                (box.width / zoom) / sx,
+                (box.height / zoom) / sy,
+                box.confidence,
+                text,
+            ))
+        return found
+
+    def _read_balance(self, image, raw_frame=None):
+        """Read (left, right) wallet balances strictly, retrying safely on miss."""
+        x0, y0, x1, y1 = _WALLET_REGION
+        wallet = self._scan(image, x0, y0, x1, y1, 2.5)
+        balance = tuple(
+            numbers(wallet, left, _WALLET_PRIMARY_Y[0], right, _WALLET_PRIMARY_Y[1])
+            for left, right in _WALLET_PRIMARY_SLOTS
+        )
+        if None not in balance:
+            self.last_wallet_diag = ()
+            return balance
+        # Step 1: check already-read tokens across the non-overlapping full span
+        # (eliminates the 25px dead zone between 1587 and 1612).
+        candidates = list(wallet)
+        balance = _fill_balance(
+            balance, wallet, _WALLET_FALLBACK_SLOTS,
+            _WALLET_FALLBACK_Y[0], _WALLET_FALLBACK_Y[1],
+        )
+        # Step 2: retry padded scans at 3.0x and 1.5x without changing strict regex.
+        if None in balance:
+            for retry_zoom in (3.0, 1.5):
+                retry_words = self._scan(image, x0, y0, x1, y1, retry_zoom, pad=True)
+                candidates.extend(retry_words)
+                balance = _fill_balance(
+                    balance, retry_words, _WALLET_FALLBACK_SLOTS,
+                    _WALLET_FALLBACK_Y[0], _WALLET_FALLBACK_Y[1],
+                )
+                if None not in balance:
+                    break
+        # Step 3: for 1280x720 captures, avoid double upscaling (1.5x * 2.5x).
+        if None in balance and raw_frame is not None and callable(getattr(self.task, "ocr", None)):
+            raw_words = self._scan_raw_wallet(raw_frame)
+            if raw_words:
+                candidates.extend(raw_words)
+                balance = _fill_balance(
+                    balance, raw_words, _WALLET_FALLBACK_SLOTS,
+                    _WALLET_FALLBACK_Y[0], _WALLET_FALLBACK_Y[1],
+                )
+        if None in balance:
+            self.last_wallet_diag = tuple(_format_wallet_diag(candidates)[:12])
+            _LOGGER.info(
+                "estate_reader wallet incomplete: balance=%s candidates=%s",
+                balance, self.last_wallet_diag,
+            )
+        else:
+            self.last_wallet_diag = ()
+        return balance
+
+    def _read_client(self, image, raw_frame=None):
         panel = self._scan(image, 16, 32, 490, 251)
         title = self._names(box for box in panel if box.y < 86)
         if "城市地产" not in title:
@@ -204,9 +496,7 @@ class EstateReader:
             # the unchanged labels but not their real layout; never claim from it.
             return EstateReading(EstateView(), reason="milestone_layout")
 
-        wallet = self._scan(image, 1420, 25, 1740, 110, 2.5)
-        balance = tuple(numbers(wallet, x, 39, right, 82)
-                        for x, right in ((1460, 1587), (1612, 1735)))
+        balance = self._read_balance(image, raw_frame=raw_frame)
 
         amounts, rates = [], []
         for x, right in ((78, 230), (300, 437)):
