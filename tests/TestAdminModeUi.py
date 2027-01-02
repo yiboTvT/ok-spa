@@ -135,6 +135,7 @@ class TestAdminModeWidgets(unittest.TestCase):
                 patch.object(admin_ui, 'IS_WINDOWS', True),
                 patch.object(admin_ui, 'uses_simplified_chinese_ui', return_value=True),
                 patch.object(admin_ui, 'is_admin', return_value=False),
+                patch.object(admin_ui, 'probe_uipi_status', return_value={'blocked': False, 'reason': 'ok'}),
                 patch.object(admin_ui, '_launch_elevated_copy', side_effect=launch),
                 patch.object(admin_ui, '_quit_application', side_effect=quit_app),
             ):
@@ -142,15 +143,31 @@ class TestAdminModeWidgets(unittest.TestCase):
                 assert status is not None
                 assert status is install_admin_mode(host), 'install must be idempotent'
                 assert len(host.findChildren(AdminModeStatus)) == 1
-                assert status.indicator.text() == '未以管理员运行'
-                assert status.indicator.property('tone') == 'warning'
-                assert '推荐' in status.indicator.toolTip()
-                assert status.restart_button.text() == '以管理员重启'
-                assert status.restart_button._icon_source == 'refresh'
+                assert status.indicator.text() == '标准权限运行'
+                assert status.indicator.property('tone') == 'neutral'
+                assert '仅当' in status.indicator.toolTip()
+                assert status.restart_button.isHidden()
+                assert not status.needs_elevation
 
                 host.show()
                 settle()
                 assert status.indicator.isVisible()
+                assert not status.restart_button.isVisible()
+                save(host, 'standard_zh')
+
+                status.refresh_uipi_status(uipi_status={
+                    'blocked': True,
+                    'reason': 'print_window_access_denied',
+                    'message_zh': '检测到 PrintWindow err=5（UIPI 隔离）',
+                    'message_en': 'PrintWindow err=5 (UIPI blocked)',
+                })
+                settle()
+                assert status.needs_elevation
+                assert status.indicator.text() == '权限低于游戏 (UIPI)'
+                assert status.indicator.property('tone') == 'warning'
+                assert 'err=5' in status.indicator.toolTip()
+                assert status.restart_button.text() == '以管理员重启'
+                assert status.restart_button._icon_source == 'refresh'
                 assert status.restart_button.isVisible()
                 assert status.restart_button._icon_label.isVisible()
                 assert status.restart_button.isEnabled()
@@ -159,7 +176,7 @@ class TestAdminModeWidgets(unittest.TestCase):
                     host.title_bar, status.restart_button.rect().center(),
                 )
                 assert host.title_bar.is_drag_area(button_center) is False
-                save(host, 'non_admin_zh')
+                save(host, 'uipi_warning_zh')
 
                 status.restart_button.click()
                 assert events == [], 'elevation must be queued so the requesting state can paint'
@@ -194,9 +211,19 @@ class TestAdminModeWidgets(unittest.TestCase):
                 patch.object(admin_ui, 'IS_WINDOWS', True),
                 patch.object(admin_ui, 'uses_simplified_chinese_ui', return_value=False),
                 patch.object(admin_ui, 'is_admin', return_value=False),
+                patch.object(admin_ui, 'probe_uipi_status', return_value={'blocked': False, 'reason': 'ok'}),
             ):
                 english_status = install_admin_mode(english_host)
-                assert english_status.indicator.text() == 'Not running as administrator'
+                assert english_status.indicator.text() == 'Standard user mode'
+                assert english_status.indicator.property('tone') == 'neutral'
+                assert english_status.restart_button.isHidden()
+                english_status.refresh_uipi_status(uipi_status={
+                    'blocked': True,
+                    'reason': 'uipi_il_mismatch',
+                    'message_zh': 'UIPI 失配',
+                    'message_en': 'UIPI mismatch',
+                })
+                assert english_status.indicator.text() == 'Below game privilege (UIPI)'
                 assert english_status.restart_button.text() == 'Restart as administrator'
                 english_host.show()
                 settle()
@@ -263,6 +290,71 @@ class TestAdminModeWidgets(unittest.TestCase):
                     assert '无法请求管理员权限' in toast.call_args.args[1]
                 assert broken.restart_button.isEnabled()
                 broken.deleteLater()
+
+            with (
+                patch.object(admin_ui, 'IS_WINDOWS', True),
+                patch.object(admin_ui, 'uses_simplified_chinese_ui', return_value=False),
+                patch.object(admin_ui, 'uses_traditional_chinese_ui', return_value=True),
+                patch.object(admin_ui, 'is_admin', return_value=False),
+                patch.object(admin_ui, 'probe_uipi_status', return_value={'blocked': False, 'reason': 'ok'}),
+            ):
+                tw_status = AdminModeStatus(elevated=False, auto_poll=False)
+                assert tw_status.indicator.text() == '標準權限運行'
+                tw_status.refresh_uipi_status(uipi_status={
+                    'blocked': True,
+                    'reason': 'uipi_il_mismatch',
+                    'message_zh': '检测到 UIPI 失配',
+                    'message_zh_tw': '檢測到 UIPI 失配',
+                    'message_en': 'UIPI mismatch',
+                })
+                assert tw_status.indicator.text() == '權限低於遊戲 (UIPI)'
+                assert tw_status.indicator.toolTip() == '檢測到 UIPI 失配'
+                assert 'UIPI mismatch' != tw_status.indicator.toolTip()
+                tw_status.refresh_uipi_status(uipi_status={
+                    'blocked': True,
+                    'reason': 'uipi_il_mismatch',
+                    'message_zh': '简中回退提示',
+                    'message_en': 'English should not appear in zh_TW',
+                })
+                # Missing message_zh_tw falls back to zh_TW _COPY tooltip, never Simplified or English.
+                assert tw_status.indicator.toolTip() == admin_ui._COPY['zh_TW']['standard_tip']
+                assert tw_status.indicator.toolTip() != '简中回退提示'
+                assert tw_status.indicator.toolTip() != 'English should not appear in zh_TW'
+                tw_status.deleteLater()
+
+            poll_host = Host()
+            hwnd_seq = [None, 1234, 1234, 5678]
+            pid_map = {1234: 100, 5678: 200}
+            probe_calls = []
+            def fake_probe(hwnd, print_window_err=None):
+                probe_calls.append(hwnd)
+                if hwnd == 1234:
+                    return {
+                        'blocked': True,
+                        'reason': 'uipi_il_mismatch',
+                        'message_zh': 'PID 100 高权限',
+                        'message_en': 'PID 100 elevated',
+                    }
+                return {'blocked': False, 'reason': 'ok' if hwnd else 'unknown'}
+            with (
+                patch.object(admin_ui, 'IS_WINDOWS', True),
+                patch.object(admin_ui, 'uses_simplified_chinese_ui', return_value=True),
+                patch.object(admin_ui, 'is_admin', return_value=False),
+                patch.object(admin_ui, '_current_game_hwnd', side_effect=lambda: hwnd_seq.pop(0) if hwnd_seq else 5678),
+                patch.object(admin_ui, 'window_process_id', side_effect=lambda h: pid_map.get(h, 0)),
+                patch.object(admin_ui, 'probe_uipi_status', side_effect=fake_probe),
+            ):
+                polled = AdminModeStatus(poll_host, elevated=False, auto_poll=False)
+                assert not polled.needs_elevation
+                polled._poll_game_window()
+                assert polled.needs_elevation
+                assert polled.indicator.text() == '权限低于游戏 (UIPI)'
+                polled._poll_game_window()
+                assert len(probe_calls) == 2, 'unchanged hwnd/pid must not re-probe'
+                polled._poll_game_window()
+                assert not polled.needs_elevation
+                assert len(probe_calls) == 3
+            poll_host.close()
 
             print('ADMIN_MODE_UI_OK')
             """

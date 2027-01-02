@@ -105,7 +105,7 @@ The default foreground mode uses your mouse and keyboard. If you want ok-spa to 
 
 One-time setup:
 
-1. Start ok-spa as administrator (the title bar shows **Administrator mode**, or choose **Restart as administrator**).
+1. Start ok-spa as administrator (right-click the shortcut or executable and choose **Run as administrator** so the title bar shows **Administrator mode**; if UIPI blocking is detected you can also click **Restart as administrator** in the title bar).
 2. After the restart a **Child Session** page appears in the sidebar. Open **Settings** on the page and choose **Enable** to turn on Windows child sessions (once only, needs administrator rights). If the game itself runs as administrator, also turn on **Run the agent as admin**.
 3. Choose **Start** on the Child Session page and enter your Windows account password (not the PIN) when asked to sign in to the child session. Once the sign-in succeeds, ok-spa switches the capture method and interaction method to **ChildSession**, then starts the official launcher inside the child session and clicks **Start Game** for you, so there is no need to switch into the child session and start the game by hand. Logging in to the game account for the first time still has to be done by you.
 
@@ -138,7 +138,7 @@ See [Development and Release](development.md#screen-capture-compatibility) for s
 
 ## Administrator mode
 
-A pill in the middle of the title bar shows the current Windows privilege level of ok-spa. Green **Administrator mode** means the app is running as administrator. Orange **Not running as administrator** means it has ordinary rights, and a **Restart as administrator** button is shown beside the status.
+A pill in the middle of the title bar shows the current Windows privilege level of ok-spa. Green **Administrator mode** means the app is running as administrator. Under standard user rights it stays neutral (**Standard user mode**) and hides **Restart as administrator**, since WGC capture and foreground input work best without elevation. Only when the target game window runs at a higher integrity level or `PrintWindow` fails with `err=5` (UIPI isolation) does it switch to orange **Below game privilege (UIPI)** and reveal **Restart as administrator**. If the game window's integrity level cannot be read, the tooltip says UIPI status is unknown rather than claiming no mismatch exists. The probe refreshes automatically when the game window handle appears, changes, disappears, or changes PID.
 
 Choosing **Restart as administrator** opens the Windows User Account Control (UAC) confirmation. After approval, ok-spa starts a new elevated instance and automatically closes the old window. Cancelling UAC leaves the current instance running and makes the button available again. If Windows cannot start the elevated process, the current window stays open and a notification shows the error code and what to do next. This action restarts ok-spa only and does not close the game.
 
